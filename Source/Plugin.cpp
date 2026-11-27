@@ -53,6 +53,11 @@ static juce::IIRCoefficients eqCoefficients (const EqSettings& e, double sr)
     }
 }
 
+static bool sameEq (const EqSettings& a, const EqSettings& b)
+{
+    return a.on == b.on && a.type == b.type && a.channel == b.channel && a.freq == b.freq && a.gain == b.gain && a.q == b.q;
+}
+
 // Look-ahead peak limiter. The output never exceeds the ceiling at its own sample rate.
 class Limiter
 {
@@ -128,6 +133,8 @@ public:
         limiter.prepare (sr * 4.0, lookAhead * 4);
         for (auto& e : envelope) e = 0.0f;
         harshEnvelope = 0.0f;
+        primed = false;
+        eqPrimed = false;
     }
 
     int latency() const { return lookAhead + juce::roundToInt (oversampling->getLatencyInSamples()); }
@@ -149,12 +156,18 @@ private:
     void processChunk (juce::AudioBuffer<float>& buffer, const Settings& s)
     {
         const int n = buffer.getNumSamples();
+
+        // only rebuild the EQ filters that actually changed
         for (int b = 0; b < numEq; ++b)
         {
+            if (eqPrimed && sameEq (s.eq[b], lastEq[b])) continue;
             const auto c = eqCoefficients (s.eq[b], sr);
             filters[b][0].setCoefficients (c);
             filters[b][1].setCoefficients (c);
+            lastEq[b] = s.eq[b];
         }
+        eqPrimed = true;
+
         lowSplit.setCutoffFrequency (s.xLow);
         highSplit.setCutoffFrequency (s.xHigh);
         lowAlign.setCutoffFrequency (s.xHigh);
@@ -162,11 +175,22 @@ private:
         float attack[3], release[3];
         for (int b = 0; b < 3; ++b) { attack[b] = timeConstant (s.band[b].attack); release[b] = timeConstant (s.band[b].release); }
         const float harshAttack = timeConstant (3.0f), harshRelease = timeConstant (60.0f);
-        const float inGain = juce::Decibels::decibelsToGain (s.input);
-        const float outGain = juce::Decibels::decibelsToGain (s.gain);
+
+        // input, output, width and drive glide across the block so automation does not click
+        const float inTarget = juce::Decibels::decibelsToGain (s.input);
+        const float outTarget = juce::Decibels::decibelsToGain (s.gain);
+        if (! primed) { lastIn = inTarget; lastOut = outTarget; lastWidth = s.width; lastSat = s.saturation; primed = true; }
+        const float inStep = (inTarget - lastIn) / (float) n;
+        const float outStep = (outTarget - lastOut) / (float) n;
+        const float widthStep = (s.width - lastWidth) / (float) n;
+        float inGain = lastIn, outGain = lastOut, widthNow = lastWidth;
 
         for (int i = 0; i < n; ++i)
         {
+            inGain += inStep;
+            outGain += outStep;
+            widthNow += widthStep;
+
             float x[2] = { buffer.getSample (0, i) * inGain, buffer.getSample (1, i) * inGain };
             for (int b = 0; b < numEq; ++b)
             {
@@ -217,27 +241,34 @@ private:
                 const float g = juce::Decibels::decibelsToGain (s.band[b].makeup - cut);
                 const float mid = 0.5f * (band[b][0] + band[b][1]) * g;
                 float side = 0.5f * (band[b][0] - band[b][1]) * g;
-                side *= b == 0 ? (s.monoBass ? 0.0f : 1.0f) : s.width;
+                side *= b == 0 ? (s.monoBass ? 0.0f : 1.0f) : widthNow;
                 out[0] += mid + side;
                 out[1] += mid - side;
             }
             buffer.setSample (0, i, out[0] * outGain);
             buffer.setSample (1, i, out[1] * outGain);
         }
+        lastIn = inTarget;
+        lastOut = outTarget;
+        lastWidth = s.width;
 
         juce::dsp::AudioBlock<float> block (buffer);
         auto up = oversampling->processSamplesUp (block);
         auto* left = up.getChannelPointer (0);
         auto* right = up.getChannelPointer (1);
-        const float drive = 1.0f + 2.0f * s.saturation;
         const float limit = juce::Decibels::decibelsToGain (s.ceiling - 0.2f);
+        const float satStep = (s.saturation - lastSat) / (float) up.getNumSamples();
+        float sat = lastSat;
         float lowest = 1.0f;
         for (size_t i = 0; i < up.getNumSamples(); ++i)
         {
-            left[i]  += s.saturation * (std::tanh (drive * left[i]) / drive - left[i]);
-            right[i] += s.saturation * (std::tanh (drive * right[i]) / drive - right[i]);
+            sat += satStep;
+            const float drive = 1.0f + 2.0f * sat;
+            left[i]  += sat * (std::tanh (drive * left[i]) / drive - left[i]);
+            right[i] += sat * (std::tanh (drive * right[i]) / drive - right[i]);
             lowest = juce::jmin (lowest, limiter.process (left[i], right[i], limit));
         }
+        lastSat = s.saturation;
         reduction[4] = juce::jmax (reduction[4], -juce::Decibels::gainToDecibels (lowest));
         oversampling->processSamplesDown (block);
 
@@ -253,6 +284,9 @@ private:
     std::unique_ptr<juce::dsp::Oversampling<float>> oversampling;
     Limiter limiter;
     float envelope[3] = { 0, 0, 0 }, harshEnvelope = 0;
+    EqSettings lastEq[numEq];
+    bool eqPrimed = false, primed = false;
+    float lastIn = 1.0f, lastOut = 1.0f, lastWidth = 1.0f, lastSat = 0.0f;
 };
 
 // Streaming loudness meter based on ITU-R BS.1770 (momentary, short-term, gated integrated)
@@ -262,10 +296,25 @@ public:
     void prepare (double sr)
     {
         blockSize = (int) (sr * 0.1);
+
+        // exact BS.1770 K-weighting (head-related shelf, then RLB high-pass), derived for any sample rate
+        const double pi = juce::MathConstants<double>::pi;
+        const double f1 = 1681.974450955533, gain1 = 3.999843853973347, q1 = 0.7071752369554196;
+        const double k1 = std::tan (pi * f1 / sr);
+        const double vh = std::pow (10.0, gain1 / 20.0), vb = std::pow (vh, 0.4996667741545416);
+        const double a01 = 1.0 + k1 / q1 + k1 * k1;
+        const juce::IIRCoefficients shelfCoefficients ((vh + vb * k1 / q1 + k1 * k1) / a01, 2.0 * (k1 * k1 - vh) / a01,
+                                                       (vh - vb * k1 / q1 + k1 * k1) / a01, 1.0,
+                                                       2.0 * (k1 * k1 - 1.0) / a01, (1.0 - k1 / q1 + k1 * k1) / a01);
+        const double f2 = 38.13547087602444, q2 = 0.5003270373238773;
+        const double k2 = std::tan (pi * f2 / sr);
+        const double a02 = 1.0 + k2 / q2 + k2 * k2;
+        const juce::IIRCoefficients highPassCoefficients (1.0, -2.0, 1.0, 1.0, 2.0 * (k2 * k2 - 1.0) / a02, (1.0 - k2 / q2 + k2 * k2) / a02);
+
         for (int c = 0; c < 2; ++c)
         {
-            shelf[c].setCoefficients (juce::IIRCoefficients::makeHighShelf (sr, 1500.0, 0.707, juce::Decibels::decibelsToGain (4.0f)));
-            highPass[c].setCoefficients (juce::IIRCoefficients::makeHighPass (sr, 38.0, 0.5));
+            shelf[c].setCoefficients (shelfCoefficients);
+            highPass[c].setCoefficients (highPassCoefficients);
             shelf[c].reset();
             highPass[c].reset();
         }
@@ -385,7 +434,7 @@ static Reference analyseReference (const juce::AudioBuffer<float>& audio, double
     return r;
 }
 
-// Rule-based analysis: tone balance (style or reference), band thresholds, then a loudness search
+// Rule-based analysis: tone balance (style or reference), dynamics and stereo checks, band thresholds, then a loudness search
 static Settings autoMaster (const juce::AudioBuffer<float>& audio, double sr, Settings s, int style, float target,
                             float strength, const Reference& reference, float& before, float& after,
                             const std::function<bool()>& cancelled)
@@ -399,6 +448,25 @@ static Settings autoMaster (const juce::AudioBuffer<float>& audio, double sr, Se
 
     before = measure (audio, sr);
     s.input = juce::jlimit (-12.0f, 12.0f, -18.0f - before);
+
+    // dynamics and stereo checks on the listened audio
+    const int frames = audio.getNumSamples();
+    const float peakDb = juce::Decibels::gainToDecibels (audio.getMagnitude (0, frames), -100.0f);
+    const float rmsDb = juce::Decibels::gainToDecibels (0.5f * (audio.getRMSLevel (0, 0, frames) + audio.getRMSLevel (1, 0, frames)), -100.0f);
+    const float crest = peakDb - rmsDb;
+    // a song that is already squashed (low crest factor) gets gentler compression
+    const float dynamics = juce::jlimit (0.4f, 1.0f, (crest - 6.0f) / 6.0f);
+    double midPower = 0.0, sidePower = 0.0;
+    const float* l = audio.getReadPointer (0);
+    const float* r = audio.getReadPointer (1);
+    for (int i = 0; i < frames; ++i)
+    {
+        const double m = 0.5 * ((double) l[i] + (double) r[i]), d = 0.5 * ((double) l[i] - (double) r[i]);
+        midPower += m * m;
+        sidePower += d * d;
+    }
+    const float sideRatio = (float) std::sqrt (sidePower / (midPower + 1.0e-12));
+
     float level[numRanges], wanted[numRanges], mean = 0.0f;
     for (int i = 0; i < numRanges; ++i) level[i] = bandLevel (audio, sr, rangeEdges[i][0], rangeEdges[i][1]);
     for (int i = 0; i < numRanges; ++i)
@@ -415,20 +483,23 @@ static Settings autoMaster (const juce::AudioBuffer<float>& audio, double sr, Se
     }
     const double edges[3][2] = { { 30.0, s.xLow }, { s.xLow, s.xHigh }, { s.xHigh, 16000.0 } };
     const float attacks[] = { 30, 15, 5 }, releases[] = { 220, 160, 100 };
+    const float ratio = 1.0f + (ratios[style] - 1.0f) * dynamics;
     for (int b = 0; b < 3; ++b)
     {
         const float t = juce::jlimit (-45.0f, -6.0f, bandLevel (audio, sr, edges[b][0], edges[b][1]) + s.input + 5.0f);
-        s.band[b] = { t, ratios[style], attacks[b], releases[b], 0.0f };
+        s.band[b] = { t, ratio, attacks[b], releases[b], 0.0f };
     }
     s.deharsh = 0.35f;
     s.deharshThreshold = juce::jlimit (-50.0f, -10.0f, bandLevel (audio, sr, 3000.0, 6000.0) + s.input + 6.0f);
     s.saturation = drives[style];
-    s.width = widths[style];
+    // a song that is already very wide is not widened further
+    s.width = sideRatio > 0.6f ? juce::jmin (widths[style], 1.0f) : widths[style];
     if (reference.loaded) target = juce::jlimit (-16.0f, -7.0f, reference.lufs);
 
+    // search the output gain until the rendered loudness hits the target (stops early once within 0.05 LU)
     float lo = -12.0f, hi = 24.0f, best = 0.0f, bestError = 1000.0f;
     after = before;
-    for (int step = 0; step < 8 && ! cancelled(); ++step)
+    for (int step = 0; step < 12 && ! cancelled(); ++step)
     {
         s.gain = 0.5f * (lo + hi);
         juce::AudioBuffer<float> test;
@@ -438,6 +509,7 @@ static Settings autoMaster (const juce::AudioBuffer<float>& audio, double sr, Se
         chain->process (test, scaled (s, strength));
         const float result = measure (test, sr);
         if (std::abs (result - target) < bestError) { bestError = std::abs (result - target); best = s.gain; after = result; }
+        if (bestError < 0.05f) break;
         if (result < target) lo = s.gain; else hi = s.gain;
     }
     s.gain = best;
@@ -454,7 +526,7 @@ class MasterProcessor : public juce::AudioProcessor, private juce::Thread
 {
 public:
     static constexpr int fftSize = 2048;
-    enum Job { idle, listening, ready, analysing, finished };
+    enum Job { idle, listening, ready, analysing, finished, loadingRef, loadedRef };
 
     juce::UndoManager undo;
     juce::AudioProcessorValueTreeState params;
@@ -465,8 +537,11 @@ public:
     float spectrum[fftSize] = {};
     double rate = 44100.0;
     Settings suggestion;
-    float lufsBefore = 0, lufsAfter = 0;
+    float lufsBefore = 0, lufsAfter = 0, sourcePeakDb = -100.0f;
     Reference reference;            // message thread only
+    juce::File pendingFile;         // reference loading runs on the analysis thread
+    Reference pendingReference;
+    bool referenceOk = false;
     int slot = 0;
 
     MasterProcessor()
@@ -485,7 +560,8 @@ public:
             for (int k = 0; k < 5; ++k) bandRaw[b][k] = raw (bandId (b, bandNames[k]));
         const char* names[] = { "input", "xlow", "xhigh", "harsh", "harshthr", "width", "sat", "gain", "ceiling", "mono", "strength", "match", "bypass" };
         for (int i = 0; i < 13; ++i) mainRaw[i] = raw (names[i]);
-        slots[0] = slots[1] = params.copyState();
+        slots[0] = params.copyState();
+        slots[1] = params.copyState();
     }
 
     ~MasterProcessor() override { stopThread (20000); }
@@ -617,23 +693,24 @@ public:
         return true;
     }
 
-    bool loadReference (const juce::File& file)
+    // Decoding and analysing a song takes a while, so it runs on the background thread.
+    bool startReferenceLoad (const juce::File& file)
     {
-        juce::AudioFormatManager formats;
-        formats.registerBasicFormats();
-        std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (file));
-        if (reader == nullptr || reader->sampleRate < 32000.0 || reader->lengthInSamples < (juce::int64) (reader->sampleRate * 3.0))
-            return false;
-        // up to 60 seconds from the middle of the song
-        const int n = (int) juce::jmin (reader->lengthInSamples, (juce::int64) (reader->sampleRate * 60.0));
-        juce::AudioBuffer<float> audio (2, n);
-        reader->read (&audio, 0, n, (reader->lengthInSamples - n) / 2, true, true);
-        auto result = analyseReference (audio, reader->sampleRate);
-        if (! result.loaded) return false;
-        result.name = file.getFileNameWithoutExtension();
-        reference = result;
-        set ("useref", 1.0f);
+        if (isThreadRunning() || job != idle) return false;
+        pendingFile = file;
+        job = loadingRef;
+        startThread();
         return true;
+    }
+
+    void finishReferenceLoad()
+    {
+        if (referenceOk)
+        {
+            reference = pendingReference;
+            set ("useref", 1.0f);
+        }
+        job = idle;
     }
 
     // ----- audio -----
@@ -654,6 +731,8 @@ public:
         dryIndex = fill = 0;
         matchGain.reset (sr, 0.2);
         matchGain.setCurrentAndTargetValue (1.0f);
+        bypassMix.reset (sr, 0.02);
+        bypassMix.setCurrentAndTargetValue (1.0f);
         setLatencySamples (chain.latency());
     }
     void releaseResources() override {}
@@ -664,7 +743,7 @@ public:
             && b.getMainInputChannelSet() == juce::AudioChannelSet::stereo();
     }
 
-    void startListening() { if (! isThreadRunning()) { position = 0; job = listening; } }
+    void startListening() { if (! isThreadRunning() && job != loadedRef) { position = 0; job = listening; } }
     void stopListening()  { int expected = listening; job.compare_exchange_strong (expected, ready); }
 
     void startAnalysis()
@@ -751,20 +830,53 @@ public:
     {
         if (auto xml = getXmlFromBinary (d, bytes))
         {
+            if (! xml->hasTagName (params.state.getType())) return;   // not a Master Lab state
             reference.loaded = xml->getBoolAttribute ("refLoaded");
             reference.name = xml->getStringAttribute ("refName");
             reference.lufs = (float) xml->getDoubleAttribute ("refLufs", -11.0);
             for (int i = 0; i < numRanges; ++i) reference.bands[i] = (float) xml->getDoubleAttribute ("ref" + juce::String (i));
             params.replaceState (juce::ValueTree::fromXml (*xml));
+            // the restored state starts a fresh session: no undo history, both A/B slots equal to it
+            undo.clear();
+            slots[0] = params.copyState();
+            slots[1] = params.copyState();
+            slot = 0;
         }
     }
 
 private:
     void run() override
     {
+        if (job == loadingRef)
+        {
+            referenceOk = false;
+            juce::AudioFormatManager formats;
+            formats.registerBasicFormats();
+            std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (pendingFile));
+            if (reader != nullptr && reader->sampleRate >= 32000.0 && reader->lengthInSamples >= (juce::int64) (reader->sampleRate * 3.0))
+            {
+                // up to 60 seconds from the middle of the song
+                const int n = (int) juce::jmin (reader->lengthInSamples, (juce::int64) (reader->sampleRate * 60.0));
+                juce::AudioBuffer<float> audio (2, n);
+                reader->read (&audio, 0, n, (reader->lengthInSamples - n) / 2, true, true);
+                if (threadShouldExit()) return;
+                auto result = analyseReference (audio, reader->sampleRate);
+                if (threadShouldExit()) return;
+                if (result.loaded)
+                {
+                    result.name = pendingFile.getFileNameWithoutExtension();
+                    pendingReference = result;
+                    referenceOk = true;
+                }
+            }
+            job = loadedRef;
+            return;
+        }
+
         const int n = position.load();
         juce::AudioBuffer<float> audio (2, n);
         for (int c = 0; c < 2; ++c) audio.copyFrom (c, 0, take, c, 0, n);
+        sourcePeakDb = juce::Decibels::gainToDecibels (audio.getMagnitude (0, n), -100.0f);
         float before = 0, after = 0;
         const auto result = autoMaster (audio, rate, baseChoice, styleChoice, targetChoice, strengthChoice,
                                         referenceChoice, before, after, [this] { return threadShouldExit(); });
@@ -817,11 +929,25 @@ private:
         float target = 1.0f;
         if (match && inMeter.shortTerm > -60.0f && outMeter.shortTerm > -60.0f)
             target = juce::Decibels::decibelsToGain (juce::jlimit (-24.0f, 0.0f, inMeter.shortTerm - outMeter.shortTerm));
-        if (offline) matchGain.setCurrentAndTargetValue (1.0f); else matchGain.setTargetValue (target);
-        if (bypass)
-            for (int c = 0; c < 2; ++c) buffer.copyFrom (c, 0, original[c], n);
+        if (offline)
+        {
+            matchGain.setCurrentAndTargetValue (1.0f);
+            bypassMix.setCurrentAndTargetValue (1.0f);
+        }
         else
-            matchGain.applyGain (buffer, n);
+        {
+            matchGain.setTargetValue (target);
+            bypassMix.setTargetValue (bypass ? 0.0f : 1.0f);
+        }
+        matchGain.applyGain (buffer, n);
+
+        // bypass crossfades between the processed and the original (latency-aligned) signal
+        for (int i = 0; i < n; ++i)
+        {
+            const float wet = bypassMix.getNextValue();
+            for (int c = 0; c < 2; ++c)
+                buffer.setSample (c, i, wet * buffer.getSample (c, i) + (1.0f - wet) * original[c][i]);
+        }
 
         juce::dsp::AudioBlock<float> block (buffer);
         auto up = peakDetector.processSamplesUp (block);
@@ -842,7 +968,7 @@ private:
     Loudness inMeter, outMeter;
     juce::dsp::Oversampling<float> peakDetector { 2, 2, juce::dsp::Oversampling<float>::filterHalfBandFIREquiripple, true };
     juce::AudioBuffer<float> take, dryDelay;
-    juce::SmoothedValue<float> matchGain;
+    juce::SmoothedValue<float> matchGain, bypassMix;
     juce::ValueTree slots[2];
     std::atomic<float>* eqRaw[numEq][6];
     std::atomic<float>* bandRaw[3][5];
@@ -1177,6 +1303,7 @@ public:
         master.setColour (juce::TextButton::textColourOffId, theme::back);
         master.onClick = [this]
         {
+            if (proc.job == MasterProcessor::loadingRef || proc.job == MasterProcessor::loadedRef) return;
             if (proc.job == MasterProcessor::listening) proc.stopListening();
             else { message = ""; proc.startListening(); }
         };
@@ -1383,8 +1510,10 @@ private:
 
     void useReference (const juce::File& file)
     {
-        message = proc.loadReference (file) ? "Reference loaded. Click AUTO MASTER to match it."
-                                            : "Could not use that file. Try a WAV of at least 3 seconds.";
+        if (proc.startReferenceLoad (file))
+            message = "Loading reference...";
+        else
+            message = "Please wait for the current job to finish, then try again.";
     }
 
     void choose (bool saving, const juce::String& pattern)
@@ -1421,6 +1550,7 @@ private:
         if (proc.job == MasterProcessor::listening)
             return "Listening " + juce::String (proc.position.load() / proc.rate, 1) + " / 15 s  -  play the loudest part of your song";
         if (proc.job == MasterProcessor::analysing || proc.job == MasterProcessor::ready) return "Analysing...";
+        if (proc.job == MasterProcessor::loadingRef || proc.job == MasterProcessor::loadedRef) return "Analysing reference...";
         if (proc.value ("bypass") > 0.5f) return "BYPASS: you are hearing the original";
         return message;
     }
@@ -1434,6 +1564,12 @@ private:
 
     void timerCallback() override
     {
+        if (proc.job == MasterProcessor::loadedRef)
+        {
+            proc.finishReferenceLoad();
+            message = proc.referenceOk ? "Reference loaded. Click AUTO MASTER to match it."
+                                       : "Could not use that file. Try a WAV of at least 3 seconds.";
+        }
         if (proc.job == MasterProcessor::ready)
         {
             if (proc.position.load() < (int) (proc.rate * 3.0))
@@ -1456,6 +1592,8 @@ private:
                 proc.apply();
                 message = "Done: " + juce::String (proc.lufsBefore, 1) + " LUFS in, about "
                         + juce::String (proc.lufsAfter, 1) + " LUFS out. Replay your song to check it.";
+                if (proc.sourcePeakDb > -0.1f)
+                    message += " Warning: the source is clipping, so lower its level before mastering.";
             }
         }
         // each mouse action becomes one undo step
